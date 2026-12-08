@@ -202,6 +202,7 @@ struct GPSession {
     var domain:      String
     var preloginCookie: String
     var portalUserAuthCookie: String
+    var preferredIP: String
 }
 
 final class GPAuthClient: NSObject, URLSessionDelegate {
@@ -264,28 +265,44 @@ final class GPAuthClient: NSObject, URLSessionDelegate {
             portal:      parsed.portal,
             domain:      parsed.domain,
             preloginCookie:        parsed.preloginCookie,
-            portalUserAuthCookie:  parsed.portalUserAuthCookie
+            portalUserAuthCookie:  parsed.portalUserAuthCookie,
+            preferredIP:           parsed.preferredIP
         )
     }
 
     func fetchTunnelConfig(session s: GPSession) async throws -> TunnelNetworkConfig {
-        let fields: [String: String] = [
-            "user":        s.user,
-            "authcookie":  s.authcookie,
-            "portal":      s.portal,
-            "domain":      s.domain,
-            "computer":    Host.current().localizedName ?? "Mac",
-            "os-version":  "Apple Mac OS X 14.0.0",
-            "clientos":    "Mac",
-            "preferred-ip":  "",
-            "preferred-ipv6": "",
-            "app-version":   "velun-1.0",
-            "client-ip":     "",
-            "client-ipv6":   "",
-            "client-version": "4100",
-        ]
+        let fields = Self.getConfigFields(
+            for: s,
+            computer: Host.current().localizedName ?? "Mac"
+        )
         let xml = try await postForm(path: "/ssl-vpn/getconfig.esp", fields: fields)
         return try GPGetConfigXML.parse(xml)
+    }
+
+    /// Request fields for `/ssl-vpn/getconfig.esp`, mirroring OpenConnect's
+    /// GlobalProtect gateway request. `app-version` is the direct-gateway
+    /// fallback OpenConnect uses; a follow-up can read the portal's
+    /// `<version>` so the real client version is reported instead.
+    static func getConfigFields(for s: GPSession, computer: String) -> [String: String] {
+        [
+            "client-type":      "1",
+            "protocol-version": "p1",
+            "internal":         "no",
+            "app-version":      "5.1.5-8",
+            "ipv6-support":     "no",
+            "clientos":         "Mac",
+            "os-version":       "Apple Mac OS X 14.0.0",
+            "hmac-algo":        "sha1,md5,sha256",
+            "enc-algo":         "aes-128-cbc,aes-256-cbc",
+            "user":             s.user,
+            "authcookie":       s.authcookie,
+            "portal":           s.portal,
+            "domain":           s.domain,
+            "computer":         computer,
+            "preferred-ip":     s.preferredIP,
+            "client-ip":        "",
+            "client-ipv6":      "",
+        ]
     }
 
     // MARK: - HTTP
@@ -331,6 +348,7 @@ struct GPLoginXMLParsed {
     var portalUserAuthCookie: String = ""
     var domain:      String = ""
     var username:    String = ""
+    var preferredIP: String = ""
     var errorMessage: String? = nil
 }
 
@@ -356,14 +374,26 @@ private final class GPLoginXMLParser: NSObject, XMLParserDelegate {
         parser.delegate = self
         parser.parse()
         var out = GPLoginXMLParsed()
-        if args.count > 1  { out.portal     = args[1] }
-        if args.count > 2  { out.authcookie = args[2] }
-        if args.count > 3  { out.preloginCookie = args[3] }
-        if args.count > 4  { out.portalUserAuthCookie = args[4] }
-        if args.count > 14 { out.domain     = args[14] }
-        if args.count > 15 { out.username   = args[15] }
+        // Gateway login arguments, in the order PAN-OS sends them (the same
+        // table OpenConnect uses):
+        //   [1] authcookie   [3] portal   [4] user   [7] domain
+        //   [14] clientVer   [15] preferred-ip
+        //   [16] portal-userauthcookie   [17] portal-prelogonuserauthcookie
+        if args.count > 1  { out.authcookie = clean(args[1]) }
+        if args.count > 3  { out.portal     = clean(args[3]) }
+        if args.count > 4  { out.username   = clean(args[4]) }
+        if args.count > 7  { out.domain     = clean(args[7]) }
+        if args.count > 15 { out.preferredIP = clean(args[15]) }
+        if args.count > 16 { out.portalUserAuthCookie = clean(args[16]) }
+        if args.count > 17 { out.preloginCookie = clean(args[17]) }
         out.errorMessage = foundError
         return out
+    }
+
+    /// PAN-OS sends `(null)` or `empty` for unused optional arguments.
+    private func clean(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed == "(null)" || trimmed == "empty") ? "" : trimmed
     }
 
     func parser(_ parser: XMLParser, didStartElement name: String,
@@ -393,9 +423,15 @@ private final class GPLoginXMLParser: NSObject, XMLParserDelegate {
 
 enum GPGetConfigXML {
     static func parse(_ xml: String) throws -> TunnelNetworkConfig {
+        if xml.contains("errors getting SSL/VPN config") {
+            throw GPError.protocolError("getconfig.esp rejected the session (errors getting SSL/VPN config)")
+        }
         let p = GPConfigParser(xml: xml)
         let result = p.parse()
-        guard !result.ipAddress.isEmpty else {
+        if result.ipAddress.isEmpty {
+            if !p.gatewayError.isEmpty {
+                throw GPError.protocolError("getconfig.esp: \(p.gatewayError)")
+            }
             throw GPError.protocolError("getconfig.esp: missing <ip-address>")
         }
         return result
@@ -410,6 +446,7 @@ private final class GPConfigParser: NSObject, XMLParserDelegate {
     private var ip = "", netmask = "255.255.255.0", gateway = "", mtu = "1400"
     private var dns: [String] = []
     private var domains: [String] = []
+    fileprivate var gatewayError = ""
     private var includes: [String] = []
     private var excludes: [String] = []
 
@@ -459,6 +496,8 @@ private final class GPConfigParser: NSObject, XMLParserDelegate {
             if !v.isEmpty { dns.append(v) }
         case "default-domain":
             if !v.isEmpty { domains.append(v) }
+        case "error", "msg", "message":
+            if !v.isEmpty { gatewayError = v }
         case "member":
             let parent = path.count >= 2 ? path[path.count - 2] : ""
             if !v.isEmpty {
