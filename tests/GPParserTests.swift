@@ -3,37 +3,45 @@ import Foundation
 func testGPLoginXML() {
     R.enter("GPLoginXML")
 
+    // Real PAN-OS 11.x gateway login response: the <argument> order is the one
+    // PAN-OS sends (and the one OpenConnect documents).
     let xml = """
     <?xml version="1.0" encoding="UTF-8" ?>
     <jnlp>
       <application-desc>
-        <argument>(empty)</argument>
-        <argument>VelunPortal</argument>
-        <argument>SECRET-AUTH-COOKIE-12345</argument>
-        <argument>PRELOG-ABCD</argument>
-        <argument>USERAUTH-XYZ</argument>
-        <argument>(null)</argument>
-        <argument>(null)</argument>
-        <argument>(null)</argument>
-        <argument>(null)</argument>
-        <argument>(null)</argument>
-        <argument>(null)</argument>
-        <argument>(null)</argument>
-        <argument>(null)</argument>
-        <argument>(empty)</argument>
-        <argument>corp.example.com</argument>
-        <argument>alice@corp.example.com</argument>
+        <argument></argument>
+        <argument>0123456789abcdef0123456789abcdef</argument>
+        <argument>0123456789abcdef0123456789abcdef01234567</argument>
+        <argument>GP_GATEWAY-N</argument>
+        <argument>alice@example.com</argument>
+        <argument>LDAP_Auth_Shared</argument>
+        <argument>vsys1</argument>
+        <argument>example.edu</argument>
+        <argument></argument>
+        <argument></argument>
+        <argument></argument>
+        <argument></argument>
+        <argument>tunnel</argument>
+        <argument>-1</argument>
+        <argument>4100</argument>
+        <argument></argument>
+        <argument>empty</argument>
+        <argument>empty</argument>
+        <argument></argument>
+        <argument>4</argument>
+        <argument></argument>
       </application-desc>
     </jnlp>
     """
     let p = GPLoginXML.parse(xml)
-    R.assertEqual(p.portal,                    "VelunPortal",              "portal arg[1]")
-    R.assertEqual(p.authcookie,                "SECRET-AUTH-COOKIE-12345", "authcookie arg[2]")
-    R.assertEqual(p.preloginCookie,            "PRELOG-ABCD",              "prelogin arg[3]")
-    R.assertEqual(p.portalUserAuthCookie,      "USERAUTH-XYZ",             "portal-userauth arg[4]")
-    R.assertEqual(p.domain,                    "corp.example.com",         "domain arg[14]")
-    R.assertEqual(p.username,                  "alice@corp.example.com",   "username arg[15]")
-    R.assertTrue(p.errorMessage == nil,                                    "no error on success")
+    R.assertEqual(p.authcookie,           "0123456789abcdef0123456789abcdef", "authcookie arg[1]")
+    R.assertEqual(p.portal,               "GP_GATEWAY-N",                   "portal arg[3]")
+    R.assertEqual(p.username,             "alice@example.com",              "username arg[4]")
+    R.assertEqual(p.domain,               "example.edu",                    "domain arg[7]")
+    R.assertEqual(p.preferredIP,          "",                               "preferred-ip arg[15]")
+    R.assertEqual(p.portalUserAuthCookie, "",                               "portal-userauthcookie arg[16]")
+    R.assertEqual(p.preloginCookie,       "",                               "portal-prelogonuserauthcookie arg[17]")
+    R.assertTrue(p.errorMessage == nil,                                     "no error on success")
 
     // Error response shape — should surface in errorMessage, not as a parse failure.
     let errXML = """
@@ -92,4 +100,54 @@ func testGPGetConfigXMLMissingIP() {
     } catch {
         R.assertTrue(true, "throws on missing ip-address")
     }
+}
+
+func testGPGetConfigXMLError() {
+    R.enter("GPGetConfigXML error")
+
+    let errorXML = """
+    <response status="error">
+      <error>Assign private IP address failed</error>
+    </response>
+    """
+    do {
+        _ = try GPGetConfigXML.parse(errorXML)
+        R.assertTrue(false, "should have thrown for an error response")
+    } catch {
+        R.assertTrue(error.localizedDescription.contains("Assign private IP address failed"),
+                     "surfaces the gateway <error>")
+    }
+
+    do {
+        _ = try GPGetConfigXML.parse("errors getting SSL/VPN config")
+        R.assertTrue(false, "should have thrown for the literal error body")
+    } catch {
+        R.assertTrue(error.localizedDescription.contains("rejected the session"),
+                     "explains a rejected getconfig")
+    }
+}
+
+func testGPGetConfigFields() {
+    R.enter("GP getconfig fields")
+
+    let s = GPSession(
+        user: "alice@example.com",
+        authcookie: "0123456789abcdef0123456789abcdef",
+        portal: "GP_GATEWAY-N",
+        domain: "example.edu",
+        preloginCookie: "",
+        portalUserAuthCookie: "",
+        preferredIP: ""
+    )
+    let f = GPAuthClient.getConfigFields(for: s, computer: "Test-Mac")
+    R.assertEqual(f["client-type"], "1", "client-type")
+    R.assertEqual(f["protocol-version"], "p1", "protocol-version")
+    R.assertEqual(f["internal"], "no", "internal")
+    R.assertEqual(f["app-version"], "5.1.5-8", "app-version")
+    R.assertEqual(f["hmac-algo"], "sha1,md5,sha256", "hmac-algo")
+    R.assertEqual(f["enc-algo"], "aes-128-cbc,aes-256-cbc", "enc-algo")
+    R.assertEqual(f["authcookie"], s.authcookie, "authcookie")
+    R.assertEqual(f["portal"], s.portal, "portal")
+    R.assertEqual(f["user"], s.user, "user")
+    R.assertEqual(f["domain"], s.domain, "domain")
 }

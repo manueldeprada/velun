@@ -21,6 +21,8 @@ struct RunAllTests {
             testGPLoginXML()
             try testGPGetConfigXML()
             testGPGetConfigXMLMissingIP()
+            testGPGetConfigXMLError()
+            testGPGetConfigFields()
             try testFortinetConfigXML()
             testFortinetEncapHeader()
             testServerAddressBareHost()
